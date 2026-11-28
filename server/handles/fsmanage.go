@@ -6,13 +6,12 @@ import (
 	"strings"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
-	"github.com/OpenListTeam/OpenList/v4/internal/task"
-
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
+	"github.com/OpenListTeam/OpenList/v4/internal/task"
 	"github.com/OpenListTeam/OpenList/v4/pkg/generic"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/server/common"
@@ -36,18 +35,19 @@ func FsMkdir(c *gin.Context) {
 		common.ErrorResp(c, err, 403)
 		return
 	}
-	if !user.CanWrite() {
-		meta, err := op.GetNearestMeta(stdpath.Dir(reqPath))
-		if err != nil {
-			if !errors.Is(errors.Cause(err), errs.MetaNotFound) {
-				common.ErrorResp(c, err, 500, true)
-				return
-			}
-		}
-		if !common.CanWrite(meta, reqPath) {
-			common.ErrorResp(c, errs.PermissionDenied, 403)
-			return
-		}
+	parentPath := stdpath.Dir(reqPath)
+	parentMeta, err := op.GetNearestMeta(parentPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !user.CanWriteContent() && !common.CanWriteContentBypassUserPerms(parentMeta, parentPath) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
+	if !common.CanWrite(user, parentMeta, parentPath) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
 	}
 	if err := fs.MakeDir(c.Request.Context(), reqPath); err != nil {
 		common.ErrorResp(c, err, 500)
@@ -57,12 +57,16 @@ func FsMkdir(c *gin.Context) {
 }
 
 type MoveCopyReq struct {
-	SrcDir    string   `json:"src_dir"`
-	DstDir    string   `json:"dst_dir"`
-	Names     []string `json:"names"`
-	Overwrite bool     `json:"overwrite"`
+	SrcDir       string   `json:"src_dir"`
+	DstDir       string   `json:"dst_dir"`
+	Names        []string `json:"names"`
+	Overwrite    bool     `json:"overwrite"`
+	SkipExisting bool     `json:"skip_existing"`
+	Merge        bool     `json:"merge"`
+	FollowSeed   bool     `json:"follow_seed"`
 }
 
+// FsMove performs batch move (individual item permission checks skipped for performance).
 func FsMove(c *gin.Context) {
 	var req MoveCopyReq
 	if err := c.ShouldBind(&req); err != nil {
@@ -83,17 +87,57 @@ func FsMove(c *gin.Context) {
 		common.ErrorResp(c, err, 403)
 		return
 	}
+	srcMeta, err := op.GetNearestMeta(srcDir)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanWrite(user, srcMeta, srcDir) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 	dstDir, err := user.JoinPath(req.DstDir)
 	if err != nil {
 		common.ErrorResp(c, err, 403)
 		return
 	}
-
-	if !req.Overwrite {
-		for _, name := range req.Names {
-			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, name), &fs.GetArgs{NoLog: true}); res != nil {
-				common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
+	dstMeta, err := op.GetNearestMeta(dstDir)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanWrite(user, dstMeta, dstDir) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
+	if !strings.HasSuffix(srcDir, "/") {
+		srcDir += "/"
+	}
+	for i, name := range req.Names {
+		if err := checkRelativePath(name); err != nil {
+			common.ErrorResp(c, err, 403)
+			return
+		}
+		// ensure req.Names is not a relative path
+		srcPath := stdpath.Join(srcDir, name)
+		if !strings.HasPrefix(srcPath+"/", srcDir) {
+			req.Names[i] = ""
+			continue
+		}
+		req.Names[i] = srcPath
+		if !req.Overwrite {
+			base := stdpath.Base(srcPath)
+			if base == "." || base == "/" {
+				common.ErrorStrResp(c, fmt.Sprintf("invalid file name [%s]", name), 400)
 				return
+			}
+			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, base), &fs.GetArgs{NoLog: true}); res != nil {
+				if !req.SkipExisting {
+					common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
+					return
+				}
+				req.Names[i] = ""
+				continue
 			}
 		}
 	}
@@ -101,14 +145,25 @@ func FsMove(c *gin.Context) {
 	// Create all tasks immediately without any synchronous validation
 	// All validation will be done asynchronously in the background
 	var addedTasks []task.TaskExtensionInfo
-	for i, name := range req.Names {
-		t, err := fs.Move(c.Request.Context(), stdpath.Join(srcDir, name), dstDir, len(req.Names) > i+1)
+	for i, p := range req.Names {
+		if p == "" {
+			continue
+		}
+		t, err := fs.Move(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
 		if t != nil {
 			addedTasks = append(addedTasks, t)
 		}
 		if err != nil {
 			common.ErrorResp(c, err, 500)
 			return
+		}
+		if req.FollowSeed {
+			seedTasks, followErr := followSeedTransfer(c, "move", p, dstDir)
+			if followErr != nil {
+				common.ErrorResp(c, followErr, 500)
+				return
+			}
+			addedTasks = append(addedTasks, seedTasks...)
 		}
 	}
 
@@ -125,6 +180,7 @@ func FsMove(c *gin.Context) {
 	}
 }
 
+// FsCopy performs batch copy (individual item permission checks skipped for performance).
 func FsCopy(c *gin.Context) {
 	var req MoveCopyReq
 	if err := c.ShouldBind(&req); err != nil {
@@ -145,17 +201,59 @@ func FsCopy(c *gin.Context) {
 		common.ErrorResp(c, err, 403)
 		return
 	}
+	srcMeta, err := op.GetNearestMeta(srcDir)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanRead(user, srcMeta, srcDir) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 	dstDir, err := user.JoinPath(req.DstDir)
 	if err != nil {
 		common.ErrorResp(c, err, 403)
 		return
 	}
+	dstMeta, err := op.GetNearestMeta(dstDir)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanWrite(user, dstMeta, dstDir) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 
-	if !req.Overwrite {
-		for _, name := range req.Names {
-			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, name), &fs.GetArgs{NoLog: true}); res != nil {
-				common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
+	if !strings.HasSuffix(srcDir, "/") {
+		srcDir += "/"
+	}
+	for i, name := range req.Names {
+		if err := checkRelativePath(name); err != nil {
+			common.ErrorResp(c, err, 403)
+			return
+		}
+		// ensure req.Names is not a relative path
+		srcPath := stdpath.Join(srcDir, name)
+		if !strings.HasPrefix(srcPath+"/", srcDir) {
+			req.Names[i] = ""
+			continue
+		}
+		req.Names[i] = srcPath
+		if !req.Overwrite {
+			base := stdpath.Base(srcPath)
+			if base == "." || base == "/" {
+				common.ErrorStrResp(c, fmt.Sprintf("invalid file name [%s]", name), 400)
 				return
+			}
+			if res, _ := fs.Get(c.Request.Context(), stdpath.Join(dstDir, base), &fs.GetArgs{NoLog: true}); res != nil {
+				if !req.SkipExisting && !req.Merge {
+					common.ErrorStrResp(c, fmt.Sprintf("file [%s] exists", name), 403)
+					return
+				} else if !req.Merge || !res.IsDir() {
+					req.Names[i] = ""
+					continue
+				}
 			}
 		}
 	}
@@ -163,14 +261,30 @@ func FsCopy(c *gin.Context) {
 	// Create all tasks immediately without any synchronous validation
 	// All validation will be done asynchronously in the background
 	var addedTasks []task.TaskExtensionInfo
-	for i, name := range req.Names {
-		t, err := fs.Copy(c.Request.Context(), stdpath.Join(srcDir, name), dstDir, len(req.Names) > i+1)
+	for i, p := range req.Names {
+		if p == "" {
+			continue
+		}
+		var t task.TaskExtensionInfo
+		if req.Merge {
+			t, err = fs.Merge(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
+		} else {
+			t, err = fs.Copy(c.Request.Context(), p, dstDir, len(req.Names) > i+1)
+		}
 		if t != nil {
 			addedTasks = append(addedTasks, t)
 		}
 		if err != nil {
 			common.ErrorResp(c, err, 500)
 			return
+		}
+		if req.FollowSeed {
+			seedTasks, followErr := followSeedTransfer(c, "copy", p, dstDir)
+			if followErr != nil {
+				common.ErrorResp(c, followErr, 500)
+				return
+			}
+			addedTasks = append(addedTasks, seedTasks...)
 		}
 	}
 
@@ -188,9 +302,10 @@ func FsCopy(c *gin.Context) {
 }
 
 type RenameReq struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	Overwrite bool   `json:"overwrite"`
+	Path       string `json:"path"`
+	Name       string `json:"name"`
+	Overwrite  bool   `json:"overwrite"`
+	FollowSeed bool   `json:"follow_seed"`
 }
 
 func FsRename(c *gin.Context) {
@@ -212,6 +327,16 @@ func FsRename(c *gin.Context) {
 		common.ErrorResp(c, err, 403)
 		return
 	}
+	parentPath := stdpath.Dir(reqPath)
+	parentMeta, err := op.GetNearestMeta(parentPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanWrite(user, parentMeta, parentPath) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
 	if !req.Overwrite {
 		dstPath := stdpath.Join(stdpath.Dir(reqPath), req.Name)
 		if dstPath != reqPath {
@@ -225,6 +350,12 @@ func FsRename(c *gin.Context) {
 		common.ErrorResp(c, err, 500)
 		return
 	}
+	if req.FollowSeed {
+		if err := followSeedRename(c, reqPath, req.Name); err != nil {
+			common.ErrorResp(c, err, 500)
+			return
+		}
+	}
 	common.SuccessResp(c)
 }
 
@@ -236,10 +367,12 @@ func checkRelativePath(path string) error {
 }
 
 type RemoveReq struct {
-	Dir   string   `json:"dir"`
-	Names []string `json:"names"`
+	Dir        string   `json:"dir"`
+	Names      []string `json:"names"`
+	FollowSeed bool     `json:"follow_seed"`
 }
 
+// FsRemove performs batch remove (individual item permission checks skipped for performance).
 func FsRemove(c *gin.Context) {
 	var req RemoveReq
 	if err := c.ShouldBind(&req); err != nil {
@@ -255,26 +388,126 @@ func FsRemove(c *gin.Context) {
 		common.ErrorResp(c, errs.PermissionDenied, 403)
 		return
 	}
-	reqDir, err := user.JoinPath(req.Dir)
+	reqPath, err := user.JoinPath(req.Dir)
 	if err != nil {
 		common.ErrorResp(c, err, 403)
 		return
 	}
-	for _, name := range req.Names {
-		err := fs.Remove(c.Request.Context(), stdpath.Join(reqDir, name))
+	meta, err := op.GetNearestMeta(reqPath)
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
+	}
+	if !common.CanWrite(user, meta, reqPath) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
+	if !strings.HasSuffix(reqPath, "/") {
+		reqPath += "/"
+	}
+	for i, name := range req.Names {
+		if err := checkRelativePath(name); err != nil {
+			common.ErrorResp(c, err, 403)
+			return
+		}
+		fullPath := stdpath.Join(reqPath, name)
+		if !strings.HasPrefix(fullPath+"/", reqPath) {
+			req.Names[i] = ""
+			continue
+		}
+		req.Names[i] = fullPath
+	}
+	for _, path := range req.Names {
+		if path == "" {
+			continue
+		}
+		source, _ := fs.Get(c.Request.Context(), path, &fs.GetArgs{NoLog: true})
+		err := fs.Remove(c.Request.Context(), path)
 		if err != nil {
 			common.ErrorResp(c, err, 500)
 			return
+		}
+		if req.FollowSeed && source != nil && !source.IsDir() {
+			if err = followSeedRemove(c, path); err != nil {
+				common.ErrorResp(c, err, 500)
+				return
+			}
 		}
 	}
 	//fs.ClearCache(req.Dir)
 	common.SuccessResp(c)
 }
 
+func seedSidecarPaths(filePath string) []string {
+	return []string{filePath + ".oss", filePath + ".torrent", filePath + ".cas", filePath + ".cas.torrent"}
+}
+
+func followSeedTransfer(c *gin.Context, operation, srcPath, dstDir string) ([]task.TaskExtensionInfo, error) {
+	source, err := fs.Get(c.Request.Context(), srcPath, &fs.GetArgs{NoLog: true})
+	if err != nil || source == nil || source.IsDir() {
+		return nil, nil
+	}
+	var tasks []task.TaskExtensionInfo
+	for _, sidecarPath := range seedSidecarPaths(srcPath) {
+		obj, err := fs.Get(c.Request.Context(), sidecarPath, &fs.GetArgs{NoLog: true})
+		if err != nil || obj == nil || obj.IsDir() {
+			continue
+		}
+		var current task.TaskExtensionInfo
+		switch operation {
+		case "copy":
+			current, err = fs.Copy(c.Request.Context(), sidecarPath, dstDir, true)
+		case "move":
+			current, err = fs.Move(c.Request.Context(), sidecarPath, dstDir, true)
+		default:
+			return nil, fmt.Errorf("unsupported seed sidecar operation %q", operation)
+		}
+		if err != nil {
+			return tasks, fmt.Errorf("%s seed sidecar %s: %w", operation, sidecarPath, err)
+		}
+		if current != nil {
+			tasks = append(tasks, current)
+		}
+	}
+	return tasks, nil
+}
+
+func followSeedRename(c *gin.Context, srcPath, newName string) error {
+	source, err := fs.Get(c.Request.Context(), srcPath, &fs.GetArgs{NoLog: true})
+	if err != nil || source == nil || source.IsDir() {
+		return nil
+	}
+	for _, sidecarPath := range seedSidecarPaths(srcPath) {
+		obj, err := fs.Get(c.Request.Context(), sidecarPath, &fs.GetArgs{NoLog: true})
+		if err != nil || obj == nil || obj.IsDir() {
+			continue
+		}
+		suffix := strings.TrimPrefix(sidecarPath, srcPath)
+		if err = fs.Rename(c.Request.Context(), sidecarPath, newName+suffix, true); err != nil {
+			return fmt.Errorf("rename seed sidecar %s: %w", sidecarPath, err)
+		}
+	}
+	return nil
+}
+
+func followSeedRemove(c *gin.Context, srcPath string) error {
+	for _, sidecarPath := range seedSidecarPaths(srcPath) {
+		obj, err := fs.Get(c.Request.Context(), sidecarPath, &fs.GetArgs{NoLog: true})
+		if err != nil || obj == nil || obj.IsDir() {
+			continue
+		}
+		if err = fs.Remove(c.Request.Context(), sidecarPath); err != nil {
+			return fmt.Errorf("remove seed sidecar %s: %w", sidecarPath, err)
+		}
+	}
+	return nil
+}
+
 type RemoveEmptyDirectoryReq struct {
 	SrcDir string `json:"src_dir"`
 }
 
+// FsRemoveEmptyDirectory recursively removes empty directories (individual item permission checks skipped for performance).
 func FsRemoveEmptyDirectory(c *gin.Context) {
 	var req RemoveEmptyDirectoryReq
 	if err := c.ShouldBind(&req); err != nil {
@@ -294,13 +527,15 @@ func FsRemoveEmptyDirectory(c *gin.Context) {
 	}
 
 	meta, err := op.GetNearestMeta(srcDir)
-	if err != nil {
-		if !errors.Is(errors.Cause(err), errs.MetaNotFound) {
-			common.ErrorResp(c, err, 500, true)
-			return
-		}
+	if err != nil && !errors.Is(errors.Cause(err), errs.MetaNotFound) {
+		common.ErrorResp(c, err, 500, true)
+		return
 	}
-	common.GinWithValue(c, conf.MetaKey, meta)
+	if !common.CanWrite(user, meta, srcDir) {
+		common.ErrorResp(c, errs.PermissionDenied, 403)
+		return
+	}
+	common.GinAppendValues(c, conf.MetaKey, meta)
 
 	rootFiles, err := fs.List(c.Request.Context(), srcDir, &fs.ListArgs{})
 	if err != nil {
@@ -386,7 +621,7 @@ func Link(c *gin.Context) {
 		common.ErrorResp(c, err, 500)
 		return
 	}
-	if storage.Config().NoLinkURL || storage.Config().OnlyLinkMFile {
+	if storage.Config().NoLinkURL {
 		common.SuccessResp(c, model.Link{
 			URL: fmt.Sprintf("%s/p%s?d&sign=%s",
 				common.GetApiUrl(c),

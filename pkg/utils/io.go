@@ -187,40 +187,41 @@ func NewClosers(c ...io.Closer) Closers {
 	return Closers(c)
 }
 
-type SyncClosersIF interface {
-	ClosersIF
-	AcquireReference() bool
-}
-
 type SyncClosers struct {
 	closers []io.Closer
-	ref     int32
+	ref     atomic.Int32
 }
 
-var _ SyncClosersIF = (*SyncClosers)(nil)
-
+// if closed, return false
 func (c *SyncClosers) AcquireReference() bool {
-	ref := atomic.AddInt32(&c.ref, 1)
+	ref := c.ref.Add(1)
 	if ref > 0 {
-		// log.Debugf("SyncClosers.AcquireReference %p,ref=%d\n", c, ref)
+		// log.Debugf("AcquireReference %p: %d", c, ref)
 		return true
 	}
-	atomic.StoreInt32(&c.ref, math.MinInt16)
+	c.ref.Store(closersClosed)
 	return false
 }
 
-func (c *SyncClosers) Close() error {
-	ref := atomic.AddInt32(&c.ref, -1)
-	if ref < -1 {
-		atomic.StoreInt32(&c.ref, math.MinInt16)
-		return nil
-	}
-	// log.Debugf("SyncClosers.Close %p,ref=%d\n", c, ref+1)
-	if ref > 0 {
-		return nil
-	}
-	atomic.StoreInt32(&c.ref, math.MinInt16)
+const closersClosed = math.MinInt32
 
+func (c *SyncClosers) Close() error {
+	for {
+		ref := c.ref.Load()
+		if ref < 0 {
+			return nil
+		}
+		if ref > 1 {
+			if c.ref.CompareAndSwap(ref, ref-1) {
+				// log.Debugf("ReleaseReference %p: %d", c, ref)
+				return nil
+			}
+		} else if c.ref.CompareAndSwap(ref, closersClosed) {
+			break
+		}
+	}
+
+	// log.Debugf("FinalClose %p", c)
 	var errs []error
 	for _, closer := range c.closers {
 		if closer != nil {
@@ -234,7 +235,7 @@ func (c *SyncClosers) Close() error {
 
 func (c *SyncClosers) Add(closer io.Closer) {
 	if closer != nil {
-		if atomic.LoadInt32(&c.ref) < 0 {
+		if c.ref.Load() < 0 {
 			panic("Not reusable")
 		}
 		c.closers = append(c.closers, closer)
@@ -243,11 +244,21 @@ func (c *SyncClosers) Add(closer io.Closer) {
 
 func (c *SyncClosers) AddIfCloser(a any) {
 	if closer, ok := a.(io.Closer); ok {
-		if atomic.LoadInt32(&c.ref) < 0 {
+		if c.ref.Load() < 0 {
 			panic("Not reusable")
 		}
 		c.closers = append(c.closers, closer)
 	}
+}
+
+var _ ClosersIF = (*SyncClosers)(nil)
+
+// 实现cache.Expirable接口
+func (c *SyncClosers) Expired() bool {
+	return c.ref.Load() < 0
+}
+func (c *SyncClosers) Length() int {
+	return len(c.closers)
 }
 
 func NewSyncClosers(c ...io.Closer) SyncClosers {
